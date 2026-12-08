@@ -65,6 +65,7 @@ export default {
 
       if (path === '/shop/owned') return json({ owned: await ownedItems(env, user), shop: shopOn(env) });
       if (path === '/shop/checkout') return shopCheckout(request, env, json, user);
+      if (path === '/tg/stars') return tgStars(request, env, json, user);
       if (path === '/shop/verify') return shopVerify(request, env, json, user);
 
       if (path === '/me') {
@@ -278,11 +279,49 @@ const tgApi = (env, method, body) => fetch(`https://api.telegram.org/bot${tgToke
 }).then(r => r.json()).catch(() => ({ ok: false }));
 const tgHookSecret = async env => hex(await hmac(enc.encode(tgToken(env)), 'gg-tg-webhook')).slice(0, 48);
 // Messages to the bot: any message gets the welcome with a Play button.
+// Telegram Stars: the same items as the Paystack shop, priced in Stars (about 50 Stars per US dollar).
+const starsOf = item => SHOP[item] ? Math.round(SHOP[item].usd * 10) * 5 : 0;
+const ITEM_NAMES = { 'plane:jet': 'Jet plane', 'plane:danfo': 'Danfo plane', 'paint:neon': 'Neon paint', 'paint:gold': 'Gold paint', 'trail:rainbow': 'Rainbow trail', 'pilot:agbada': 'Agbada outfit', 'pilot:crown': 'Gold Crown', 'gun:rpg': 'RPG Launcher', 'gun:laser': 'Laser Blaster' };
+async function tgStars(request, env, json, user) {
+  if (!tgOn(env) || user === 'guest') return json({ ok: false, reason: 'Stars payments are not set up yet.' }, 503);
+  const body = await request.json().catch(() => ({}));
+  const item = String(body.item || ''), stars = starsOf(item);
+  if (!stars) return json({ ok: false, reason: 'That item is not for sale.' }, 400);
+  if ((await ownedItems(env, user)).includes(item)) return json({ ok: false, reason: 'You already own this.' }, 409);
+  const nonce = crypto.randomUUID();
+  await env.SESSIONS.put('star:' + nonce, JSON.stringify({ user, item, stars, at: Date.now() }), { expirationTtl: 60 * 60 * 24 * 7 });
+  const r = await tgApi(env, 'createInvoiceLink', {
+    title: ITEM_NAMES[item] || item, description: 'Unlocks ' + (ITEM_NAMES[item] || item) + ' in General Ginger Flight, for good.',
+    payload: nonce, currency: 'XTR', prices: [{ label: ITEM_NAMES[item] || item, amount: stars }]
+  });
+  if (!r.ok || !r.result) return json({ ok: false, reason: 'Could not open the payment. Try again.' }, 502);
+  return json({ ok: true, link: r.result, stars });
+}
 async function tgWebhook(request, env, json) {
   if (!tgOn(env)) return json({ ok: false }, 400);
   if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await tgHookSecret(env)) return json({ ok: false }, 401);
   const upd = await request.json().catch(() => ({}));
+  // Stars checkout step 1: Telegram asks if the order is still valid.
+  const pq = upd.pre_checkout_query;
+  if (pq) {
+    const rec = JSON.parse((await env.SESSIONS.get('star:' + pq.invoice_payload)) || 'null');
+    const ok = !!(rec && pq.currency === 'XTR' && pq.total_amount === rec.stars && !(await ownedItems(env, rec.user)).includes(rec.item));
+    await tgApi(env, 'answerPreCheckoutQuery', ok ? { pre_checkout_query_id: pq.id, ok: true } : { pre_checkout_query_id: pq.id, ok: false, error_message: 'This order has expired or you already own it. Open the shop again.' });
+    return json({ ok: true });
+  }
   const m = upd.message;
+  // Stars checkout step 2: paid. Unlock the item on the player's account.
+  if (m && m.successful_payment) {
+    const sp = m.successful_payment, rec = JSON.parse((await env.SESSIONS.get('star:' + sp.invoice_payload)) || 'null');
+    if (rec && sp.currency === 'XTR' && sp.total_amount >= rec.stars) {
+      const owned = await ownedItems(env, rec.user);
+      if (!owned.includes(rec.item)) { owned.push(rec.item); await env.SESSIONS.put('owned:' + rec.user, JSON.stringify(owned)); }
+      await env.SESSIONS.put('starpay:' + sp.telegram_payment_charge_id, JSON.stringify({ user: rec.user, item: rec.item, stars: sp.total_amount, tg: m.from && m.from.id, at: new Date().toISOString() }));
+      await env.SESSIONS.delete('star:' + sp.invoice_payload);
+      await tgApi(env, 'sendMessage', { chat_id: m.chat.id, text: '✅ ' + (ITEM_NAMES[rec.item] || rec.item) + ' unlocked! Open the game and pick it in the Hangar.', reply_markup: { inline_keyboard: [[{ text: '🛩 Play now', web_app: { url: PLAY_URL } }]] } });
+    }
+    return json({ ok: true });
+  }
   if (m && m.chat && m.chat.type === 'private') {
     await tgApi(env, 'sendMessage', {
       chat_id: m.chat.id,
@@ -296,7 +335,7 @@ async function tgWebhook(request, env, json) {
 async function tgSetup(env, json) {
   if (!tgOn(env)) return json({ ok: false, reason: 'No bot token yet.' }, 400);
   const me = await tgApi(env, 'getMe', {});
-  const hook = await tgApi(env, 'setWebhook', { url: 'https://generalgingergame.com/api/tg/webhook', secret_token: await tgHookSecret(env), allowed_updates: ['message'] });
+  const hook = await tgApi(env, 'setWebhook', { url: 'https://generalgingergame.com/api/tg/webhook', secret_token: await tgHookSecret(env), allowed_updates: ['message', 'pre_checkout_query'] });
   const menu = await tgApi(env, 'setChatMenuButton', { menu_button: { type: 'web_app', text: 'Play', web_app: { url: PLAY_URL } } });
   const desc = await tgApi(env, 'setMyDescription', { description: 'Fly the General\'s biplane and overthrow the Ginger King. Free 3D flying game, right here in Telegram. Tap Start, then Play.' });
   const short = await tgApi(env, 'setMyShortDescription', { short_description: 'Free 3D flying game. Overthrow the Ginger King 👑' });

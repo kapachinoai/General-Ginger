@@ -1760,7 +1760,8 @@ if (typeof globalThis !== 'undefined') globalThis.GGSim = GGSim;
     try { Object.assign(loadout, JSON.parse(localStorage.getItem(SKIN_KEY) || '{}')); } catch (e) {}
     for (const k in SKINS) { const it = SKINS[k].find(x => x.id === loadout[k]); if (!it || !isOpen(k, it)) loadout[k] = SKINS[k][0].id; }
     let inNigeria = false; try { inNigeria = Intl.DateTimeFormat().resolvedOptions().timeZone === 'Africa/Lagos'; } catch (e) {}
-    const priceOf = u => inNigeria ? '₦' + u.ngn.toLocaleString('en') : '$' + u.usd.toFixed(2);
+    const starsOf = u => Math.round(u.usd * 10) * 5; // Telegram Stars price, same rule as the server
+    const priceOf = u => IN_TG ? '⭐ ' + starsOf(u) : inNigeria ? '₦' + u.ngn.toLocaleString('en') : '$' + u.usd.toFixed(2);
     const trailColors = () => (SKINS.trail.find(x => x.id === loadout.trail) || SKINS.trail[0]).c;
 
     /* ================= Game objects ================= */
@@ -2130,10 +2131,26 @@ if (typeof globalThis !== 'undefined') globalThis.GGSim = GGSim;
     }
     // Paid skins: Paystack checkout. The server sets the price and confirms the payment.
     let buying = false, shopLive = false;
+    if (IN_TG) shopLive = true; // inside Telegram the shop takes Telegram Stars
     async function buySkin(kind, it) {
       if (buying) return;
       if (!GG_API) { toast(t('hgSoon', { n: priceOf(it.unlock) }), 1.8); return; }
       if (authOn && !(account && account.signedIn)) { toast(t('hgSignIn'), 2); closeHangar(); openSignin('login'); return; }
+      if (IN_TG && tgApp() && tgApp().openInvoice) { // Telegram Stars
+        buying = true; toast(t('hgOpening'), 3);
+        const item = kind + ':' + it.id;
+        const s = await api('/tg/stars', { item }, 12000);
+        buying = false;
+        if (!(s.ok && s.body.link)) { toast(tr(s.body && s.body.reason) || t('hgPayFail'), 2.5); return; }
+        tgApp().openInvoice(s.body.link, async status => {
+          if (status !== 'paid') { if (status === 'failed') toast(t('hgPayFail'), 2.5); return; }
+          toast(t('hgChecking'), 4);
+          for (let i = 0; i < 10 && !owned.includes(item); i++) { await syncOwned(); if (!owned.includes(item)) await new Promise(r => setTimeout(r, 1500)); }
+          if (owned.includes(item)) { loadout[kind] = it.id; applyLoadout(); toast(t('hgUnlocked'), 3); renderHangar(); }
+          else toast(t('hgChecking'), 3);
+        });
+        return;
+      }
       buying = true; toast(t('hgOpening'), 3);
       const r = await api('/shop/checkout', { item: kind + ':' + it.id, region: inNigeria ? 'ng' : 'intl', ret: location.origin + location.pathname }, 12000);
       buying = false;
@@ -2143,7 +2160,7 @@ if (typeof globalThis !== 'undefined') globalThis.GGSim = GGSim;
     async function syncOwned() {
       if (!GG_API || !(account && account.signedIn)) return;
       const r = await api('/shop/owned');
-      if (r.ok && Array.isArray(r.body.owned)) { shopLive = !!r.body.shop; owned = r.body.owned; try { localStorage.setItem(OWN_KEY, JSON.stringify(owned)); } catch (e) {} if (!$('hangar').hidden) renderHangar(); }
+      if (r.ok && Array.isArray(r.body.owned)) { shopLive = IN_TG || !!r.body.shop; owned = r.body.owned; try { localStorage.setItem(OWN_KEY, JSON.stringify(owned)); } catch (e) {} if (!$('hangar').hidden) renderHangar(); }
     }
     // Back from Paystack: confirm the payment, unlock and equip the skin.
     (async () => {

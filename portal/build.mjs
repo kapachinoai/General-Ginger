@@ -111,7 +111,7 @@ function build(portal) {
       if (ok && state === 'over') revive(); else if (!ok) toast(t('adNone'), 2);
     });
     async function startGame0() {`);
-  s = rep(s, "      lastRun = { score: sim.score, level: sim.level }; $('share-btn').hidden = false; $('tg-btn').hidden = false;",
+  s = rep(s, "      lastRun = { score: sim.score, level: sim.level }; $('share-btn').hidden = false; $('tg-btn').hidden = IN_TG;\n      if (IN_TG) $('share-btn').textContent = t('tgInvite');",
     "      lastRun = { score: sim.score, level: sim.level };\n      revOffered = Ads.can() && !revUsed && sim.score >= (window.GG_REVIVE_MIN ?? 1500); $('revive-btn').hidden = !revOffered;");
   // Tell the portal when the player is actually flying, and when loading is done.
   s = rep(s, '      updatePause(dt);\n', '      updatePause(dt);\n      Ads.track(state === \'playing\');\n');
@@ -124,6 +124,11 @@ function build(portal) {
     s = rep(s, ": t('hgAd', { n: fmt(PALT[hgKind + ':' + it.id]) });", ": t('hgBest', { n: fmt(PALT[hgKind + ':' + it.id]) });");
     s = rep(s, 'if (!open && it.unlock.ngn) { adUnlock(hgKind, it); return; }', 'if (!open && it.unlock.ngn) return;');
   }
+  // No Telegram Mini App on portals: switch it off and drop its outside links.
+  s = rep(s, '  const IN_TG = !!TG_DATA;', '  const IN_TG = false;');
+  s = rep(s, "sc.src = 'https://telegram.org/js/telegram-web-app.js';", "sc.src = '';");
+  s = rep(s, "const link = 'https://t.me/' + TG_BOT + '?start=inv';", "const link = '';");
+  s = rep(s, "tgApp().openTelegramLink('https://t.me/share/url?url=' + encodeURIComponent(link)", "tgApp().openTelegramLink(encodeURIComponent(link)");
   // Anything left that points outside?
   const left = (s.match(/https?:\/\/[^\s"'<>)]+/g) || []).filter(u => !/sdk\.crazygames\.com|game-cdn\.poki\.com|html5\.api\.gamedistribution\.com|www\.w3\.org/.test(u));
   if (left.length) console.warn(portal, 'outside URLs left:', left);

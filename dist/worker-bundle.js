@@ -447,6 +447,9 @@ export default {
     if (path === '/login') return login(request, env, json);
     if (path === '/stats') return stats(env, json);
     if (path === '/hit') return hit(request, env, json);
+    if (path === '/tg/login') return tgLogin(request, env, json);
+    if (path === '/tg/webhook') return tgWebhook(request, env, json);
+    if (path === '/tg/setup') return tgSetup(env, json);
 
     try {
       const user = await requireUser(request, env);
@@ -606,6 +609,89 @@ async function hit(request, env, json) {
     await env.SESSIONS.put(key, JSON.stringify(day), { expirationTtl: 60 * 60 * 24 * 180 });
     return json({ ok: true });
   } catch (e) { return json({ ok: false }, 500); }
+}
+
+// ===================== Telegram =====================
+// The game runs as a Telegram Mini App. Players are signed in with their Telegram account:
+// Telegram signs the player's details (initData) with our bot token, we check that signature,
+// then sign them in to a Supabase account tied to their Telegram id. No password for the player to type.
+const PLAY_URL = 'https://generalgingergame.com/play/?src=tg';
+const tgOn = env => !!String(env.TELEGRAM_BOT_TOKEN || '').trim();
+const tgToken = env => String(env.TELEGRAM_BOT_TOKEN || '').trim();
+const enc = new TextEncoder();
+const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+async function hmac(keyBytes, msg) {
+  const k = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return crypto.subtle.sign('HMAC', k, enc.encode(msg));
+}
+// Returns the Telegram user if initData is genuine and less than a day old, otherwise null.
+async function tgCheck(env, initData) {
+  const q = new URLSearchParams(String(initData || ''));
+  const hash = q.get('hash'); if (!hash) return null;
+  q.delete('hash');
+  const check = [...q.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => k + '=' + v).join('\n');
+  const secret = await hmac(enc.encode('WebAppData'), tgToken(env));
+  if (hex(await hmac(secret, check)) !== hash) return null;
+  if (Date.now() / 1000 - parseInt(q.get('auth_date') || '0', 10) > 86400) return null;
+  try { const u = JSON.parse(q.get('user') || 'null'); return u && u.id ? u : null; } catch (e) { return null; }
+}
+async function tgLogin(request, env, json) {
+  if (!tgOn(env) || !supabaseOn(env)) return json({ ok: false, reason: 'Telegram sign-in is not set up yet.' }, 400);
+  const body = await request.json().catch(() => ({}));
+  const u = await tgCheck(env, body.initData);
+  if (!u) return json({ ok: false, reason: 'Could not verify your Telegram account.' }, 401);
+  const email = `tg${u.id}@tg.generalgingergame.com`;
+  const password = hex(await hmac(enc.encode(tgToken(env)), 'gg-tg-login:' + u.id)).slice(0, 48);
+  const grant = () => fetch(env.SUPABASE_URL.replace(/\/+$/, '') + '/auth/v1/token?grant_type=password', {
+    method: 'POST', headers: { apikey: String(env.SUPABASE_ANON_KEY || '').trim(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password })
+  });
+  let tr = await grant();
+  if (!tr.ok) {
+    const known = await env.SESSIONS.get('tgu:' + u.id);
+    if (known) { // existing player whose login key changed (e.g. a new bot token): reset it
+      await sb(env, 'PUT', `/auth/v1/admin/users/${encodeURIComponent(known)}`, { password });
+    } else { // first visit: make the account
+      const cr = await sb(env, 'POST', '/auth/v1/admin/users', { email, password, email_confirm: true, user_metadata: { telegram_id: u.id, telegram_username: u.username || null } });
+      if (cr.ok) { const made = await cr.json(); const id = made.id || (made.user && made.user.id); if (id) await env.SESSIONS.put('tgu:' + u.id, id); }
+    }
+    tr = await grant();
+  }
+  if (!tr.ok) return json({ ok: false, reason: 'Telegram sign-in failed. Try again.' }, 502);
+  const t = await tr.json();
+  if (t.user && t.user.id) await env.SESSIONS.put('tgu:' + u.id, t.user.id);
+  const prof = t.user && t.user.id ? await getProfile(env, t.user.id) : null;
+  const suggest = String(u.username || u.first_name || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 15);
+  return json({ ok: true, tag: prof ? prof.tag : null, suggest: suggest.length >= 3 ? suggest : '', access_token: t.access_token, refresh_token: t.refresh_token, expires_in: t.expires_in });
+}
+const tgApi = (env, method, body) => fetch(`https://api.telegram.org/bot${tgToken(env)}/${method}`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+}).then(r => r.json()).catch(() => ({ ok: false }));
+const tgHookSecret = async env => hex(await hmac(enc.encode(tgToken(env)), 'gg-tg-webhook')).slice(0, 48);
+// Messages to the bot: any message gets the welcome with a Play button.
+async function tgWebhook(request, env, json) {
+  if (!tgOn(env)) return json({ ok: false }, 400);
+  if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await tgHookSecret(env)) return json({ ok: false }, 401);
+  const upd = await request.json().catch(() => ({}));
+  const m = upd.message;
+  if (m && m.chat && m.chat.type === 'private') {
+    await tgApi(env, 'sendMessage', {
+      chat_id: m.chat.id,
+      text: "👑 Welcome to General Ginger, pilot!\n\nThe Ginger King has taken the throne of Spicelantis. Fly your biplane, dodge his army and take him down.\n\nTap Play to start. Your scores save to your Telegram account automatically.",
+      reply_markup: { inline_keyboard: [[{ text: '🛩 Play now', web_app: { url: PLAY_URL } }], [{ text: '📢 Join the Ginger Army', url: 'https://t.me/Thegingerarmy' }]] }
+    });
+  }
+  return json({ ok: true });
+}
+// One-time setup, safe to run again: points the bot at this server and adds the Play button next to the chat box.
+async function tgSetup(env, json) {
+  if (!tgOn(env)) return json({ ok: false, reason: 'No bot token yet.' }, 400);
+  const me = await tgApi(env, 'getMe', {});
+  const hook = await tgApi(env, 'setWebhook', { url: 'https://generalgingergame.com/api/tg/webhook', secret_token: await tgHookSecret(env), allowed_updates: ['message'] });
+  const menu = await tgApi(env, 'setChatMenuButton', { menu_button: { type: 'web_app', text: 'Play', web_app: { url: PLAY_URL } } });
+  const desc = await tgApi(env, 'setMyDescription', { description: 'Fly the General\'s biplane and overthrow the Ginger King. Free 3D flying game, right here in Telegram. Tap Start, then Play.' });
+  const short = await tgApi(env, 'setMyShortDescription', { short_description: 'Free 3D flying game. Overthrow the Ginger King 👑' });
+  return json({ ok: !!(me.ok && hook.ok && menu.ok), bot: me.result ? me.result.username : null, webhook: hook.ok, menu: menu.ok, description: !!(desc.ok && short.ok) });
 }
 
 // Public numbers for the landing page: waitlist size, players, top 5. Cached for a minute.

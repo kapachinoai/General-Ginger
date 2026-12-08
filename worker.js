@@ -326,7 +326,7 @@ async function creditReferral(env, user) {
     (reward ? '🎁 You unlocked the ' + ITEM_NAMES[reward] + '! Pick it in the Hangar.' : next ? (next - refs.n) + ' more for the ' + ITEM_NAMES[REF_REWARDS[next]] + '.' : 'Legend. Keep the army growing 👑');
   if (pend.refTg && tgOn(env)) await tgApi(env, 'sendMessage', { chat_id: pend.refTg, text, reply_markup: { inline_keyboard: [[{ text: '🛩 Play now', web_app: { url: PLAY_URL } }]] } });
 }
-const PAY_SUPPORT = '@GENERAL_GINGER';
+const PAY_SUPPORT = 'generalginger.game@gmail.com';
 async function tgWebhook(request, env, json) {
   if (!tgOn(env)) return json({ ok: false }, 400);
   if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await tgHookSecret(env)) return json({ ok: false }, 401);
@@ -356,8 +356,8 @@ async function tgWebhook(request, env, json) {
     // Required by Telegram for bots that sell with Stars.
     await tgApi(env, 'sendMessage', {
       chat_id: m.chat.id,
-      text: "🛟 Payment help\n\nBought something and didn't get it, or charged by mistake? Message " + PAY_SUPPORT + " with your Telegram name, what you bought and when. We reply within 48 hours.\n\nShop items are looks only (paint, planes, guns). They give no advantage in the game.",
-      reply_markup: { inline_keyboard: [[{ text: '💬 Message support', url: 'https://t.me/' + PAY_SUPPORT.slice(1) }]] }
+      text: "🛟 Payment help\n\nBought something and didn't get it, or charged by mistake? Email " + PAY_SUPPORT + " with your Telegram name, what you bought and when. We reply within 48 hours.\n\nShop items are looks only (paint, planes, guns). They give no advantage in the game.",
+      reply_markup: { inline_keyboard: [[{ text: '🛩 Back to the game', web_app: { url: PLAY_URL } }]] }
     });
     return json({ ok: true });
   }

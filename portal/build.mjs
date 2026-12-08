@@ -127,7 +127,8 @@ function build(portal) {
   // No Telegram Mini App on portals: switch it off and drop its outside links.
   s = rep(s, '  const IN_TG = !!TG_DATA;', '  const IN_TG = false;');
   s = rep(s, "sc.src = 'https://telegram.org/js/telegram-web-app.js';", "sc.src = '';");
-  s = rep(s, "const link = 'https://t.me/' + TG_BOT + '?start=inv';", "const link = '';");
+  s = rep(s, "w.openTelegramLink('https://t.me/share/url?url=' + encodeURIComponent(TG_INVITE)", "w.openTelegramLink(encodeURIComponent(TG_INVITE)");
+  s = rep(s, "  const TG_INVITE = 'https://t.me/' + TG_BOT + '?start=' + (TG_ID ? 'r' + TG_ID : 'inv');", "  const TG_INVITE = '';");
   s = rep(s, "tgApp().openTelegramLink('https://t.me/share/url?url=' + encodeURIComponent(link)", "tgApp().openTelegramLink(encodeURIComponent(link)");
   // Anything left that points outside?
   const left = (s.match(/https?:\/\/[^\s"'<>)]+/g) || []).filter(u => !/sdk\.crazygames\.com|game-cdn\.poki\.com|html5\.api\.gamedistribution\.com|www\.w3\.org/.test(u));

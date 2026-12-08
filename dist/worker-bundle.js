@@ -463,7 +463,8 @@ export default {
         if (!supabaseOn(env)) return json({ signedIn: false });
         const prof = await getProfile(env, user);
         const today = await pointsToday(env, user);
-        return json({ signedIn: true, tag: prof ? prof.tag : null, total: prof ? prof.total_points : 0, today, dailyCap: dailyCap(env) });
+        const refs = JSON.parse((await env.SESSIONS.get('refs:' + user)) || '{}');
+        return json({ signedIn: true, tag: prof ? prof.tag : null, total: prof ? prof.total_points : 0, today, dailyCap: dailyCap(env), invites: refs.n || 0 });
       }
 
       if (path === '/profile') {
@@ -525,6 +526,7 @@ export default {
 
         const points = GGSim.points(s);
         const saved = await savePoints(env, user, body.sessionId, s.score, points);
+        try { await creditReferral(env, user); } catch (e) {}
         return json({ verified: true, score: s.score, points, awarded: saved.awarded, total: saved.total, today: saved.today, dailyCap: dailyCap(env) });
       }
 
@@ -654,7 +656,14 @@ async function tgLogin(request, env, json) {
       await sb(env, 'PUT', `/auth/v1/admin/users/${encodeURIComponent(known)}`, { password });
     } else { // first visit: make the account
       const cr = await sb(env, 'POST', '/auth/v1/admin/users', { email, password, email_confirm: true, user_metadata: { telegram_id: u.id, telegram_username: u.username || null } });
-      if (cr.ok) { const made = await cr.json(); const id = made.id || (made.user && made.user.id); if (id) await env.SESSIONS.put('tgu:' + u.id, id); }
+      if (cr.ok) {
+        const made = await cr.json(); const id = made.id || (made.user && made.user.id);
+        if (id) {
+          await env.SESSIONS.put('tgu:' + u.id, id);
+          const refTg = await env.SESSIONS.get('tgref:' + u.id), refUser = refTg ? await env.SESSIONS.get('tgu:' + refTg) : null;
+          if (refUser && refUser !== id) await env.SESSIONS.put('refpending:' + id, JSON.stringify({ refUser, refTg }), { expirationTtl: 60 * 60 * 24 * 30 });
+        }
+      }
     }
     tr = await grant();
   }
@@ -688,6 +697,26 @@ async function tgStars(request, env, json, user) {
   if (!r.ok || !r.result) return json({ ok: false, reason: 'Could not open the payment. Try again.' }, 502);
   return json({ ok: true, link: r.result, stars });
 }
+// Invite rewards: a friend counts once they joined through your link AND finished a verified flight.
+const REF_REWARDS = { 1: 'paint:neon', 3: 'gun:laser', 10: 'plane:jet' };
+async function creditReferral(env, user) {
+  const pend = JSON.parse((await env.SESSIONS.get('refpending:' + user)) || 'null');
+  if (!pend) return;
+  await env.SESSIONS.delete('refpending:' + user);
+  const refs = JSON.parse((await env.SESSIONS.get('refs:' + pend.refUser)) || '{"n":0,"who":[]}');
+  if (refs.who.includes(user)) return;
+  refs.who.push(user); refs.n = refs.who.length;
+  await env.SESSIONS.put('refs:' + pend.refUser, JSON.stringify(refs));
+  const reward = REF_REWARDS[refs.n];
+  if (reward) {
+    const owned = await ownedItems(env, pend.refUser);
+    if (!owned.includes(reward)) { owned.push(reward); await env.SESSIONS.put('owned:' + pend.refUser, JSON.stringify(owned)); }
+  }
+  const next = Object.keys(REF_REWARDS).map(Number).find(k => k > refs.n);
+  const text = '🎉 A friend you invited just finished their first flight! Invites: ' + refs.n + '.\n' +
+    (reward ? '🎁 You unlocked the ' + ITEM_NAMES[reward] + '! Pick it in the Hangar.' : next ? (next - refs.n) + ' more for the ' + ITEM_NAMES[REF_REWARDS[next]] + '.' : 'Legend. Keep the army growing 👑');
+  if (pend.refTg && tgOn(env)) await tgApi(env, 'sendMessage', { chat_id: pend.refTg, text, reply_markup: { inline_keyboard: [[{ text: '🛩 Play now', web_app: { url: PLAY_URL } }]] } });
+}
 async function tgWebhook(request, env, json) {
   if (!tgOn(env)) return json({ ok: false }, 400);
   if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await tgHookSecret(env)) return json({ ok: false }, 401);
@@ -714,6 +743,9 @@ async function tgWebhook(request, env, json) {
     return json({ ok: true });
   }
   if (m && m.chat && m.chat.type === 'private') {
+    const ref = /^\/start\s+r(\d{3,15})$/.exec(String(m.text || '').trim());
+    if (ref && m.from && String(m.from.id) !== ref[1] && !(await env.SESSIONS.get('tgu:' + m.from.id)) && !(await env.SESSIONS.get('tgref:' + m.from.id)))
+      await env.SESSIONS.put('tgref:' + m.from.id, ref[1], { expirationTtl: 60 * 60 * 24 * 30 });
     await tgApi(env, 'sendMessage', {
       chat_id: m.chat.id,
       text: "👑 Welcome to General Ginger, pilot!\n\nThe Ginger King has taken the throne of Spicelantis. Fly your biplane, dodge his army and take him down.\n\nTap Play to start. Your scores save to your Telegram account automatically.",
